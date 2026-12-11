@@ -76,6 +76,7 @@ func Emit(paths []string, opts Options) ([]byte, error) {
 		funcs:     make(map[string]*funcDecl),
 		vars:      make(map[string]*varDecl),
 		funcTypes: make(map[string]funcTypeDecl),
+		enumDecls: make(map[string]*enumDecl),
 		macros:    make(map[string]*macroDef),
 	}
 
@@ -188,9 +189,21 @@ type generator struct {
 	funcs     map[string]*funcDecl
 	vars      map[string]*varDecl
 	funcTypes map[string]funcTypeDecl
+	enumDecls map[string]*enumDecl
 	macros    map[string]*macroDef
 	order     int
 }
+
+type enumDecl struct {
+	name   string
+	cname  string
+	typ    string // Go type name, e.g. "c.Int"
+	values map[string]int64 // constant name -> value
+	notes  []note
+	order  int
+}
+
+func (e *enumDecl) ordinal() int { return e.order }
 
 func (g *generator) nextOrder() int {
 	g.order++
@@ -255,6 +268,19 @@ func (g *generator) walkTU(tu *clang.TU) {
 				return clang.VisitContinue
 			}
 			g.addEnumConsts(c)
+			// Store enum type information for emission
+			if def := c.Definition(); def.Kind() == clang.CursorEnumDecl && def.Spelling() != "" {
+				key := g.rename.name(def.Spelling())
+				if _, exists := g.enumDecls[key]; !exists {
+					g.enumDecls[key] = &enumDecl{
+						name:   g.rename.name(def.Spelling()),
+						cname:  def.Spelling(),
+						typ:    "c.Int",
+						values: map[string]int64{},
+						order:  g.nextOrder(),
+					}
+				}
+			}
 		case clang.CursorTypedefDecl:
 			if !g.isAllowed(c.Location().File) {
 				return clang.VisitContinue
@@ -903,6 +929,7 @@ func (g *generator) emit() []byte {
 	g.emitHeader(&buf)
 	g.emitFuncTypes(&buf)
 	g.emitStructs(&buf)
+	g.emitEnums(&buf)
 	g.emitConsts(&buf)
 	g.emitVars(&buf)
 	g.emitFuncs(&buf)
@@ -964,6 +991,35 @@ func (g *generator) emitStructs(buf *strings.Builder) {
 			}
 		}
 		buf.WriteString("}\n")
+	}
+}
+
+func (g *generator) emitEnums(buf *strings.Builder) {
+	for _, e := range sorted(g.enumDecls) {
+		buf.WriteString("\n")
+		emitNotes(buf, e.notes)
+		buf.WriteString("//so:extern ")
+		if e.typ != "" {
+			buf.WriteString("type ")
+			buf.WriteString(e.name)
+			buf.WriteString(" ")
+			buf.WriteString(e.typ)
+			buf.WriteString("\n")
+		}
+		// Emit enum constants that are not already emitted
+		if len(e.values) > 0 {
+			for name, value := range e.values {
+				if _, exists := g.consts[name]; !exists {
+					buf.WriteString("//so:extern ")
+					buf.WriteString(name)
+					buf.WriteString("\nconst ")
+					buf.WriteString(name)
+					buf.WriteString(" = ")
+					buf.WriteString(strconv.FormatInt(value, 10))
+					buf.WriteString("\n")
+				}
+			}
+		}
 	}
 }
 
