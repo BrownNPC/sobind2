@@ -998,7 +998,7 @@ func (g *generator) emitEnums(buf *strings.Builder) {
 	for _, e := range sorted(g.enumDecls) {
 		buf.WriteString("\n")
 		emitNotes(buf, e.notes)
-		buf.WriteString("//so:extern ")
+		buf.WriteString("//so:extern\n")
 		if e.typ != "" {
 			buf.WriteString("type ")
 			buf.WriteString(e.name)
