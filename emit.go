@@ -779,7 +779,18 @@ func (g *generator) walkMacros() {
 			g.consts[name] = constDecl{
 				name:  g.rename.name(name),
 				cname: name,
+				value: "0",
 				notes: []note{{noteSkipped, name, reason}},
+				order: g.nextOrder(),
+			}
+		case kind == macroOther:
+			// Macro could not be expressed as a constant (e.g. involves
+			// other macros like SDL_UINT64_C()). Fall back to zero.
+			g.consts[name] = constDecl{
+				name:  g.rename.name(name),
+				cname: name,
+				value: "0",
+				notes: []note{{noteSkipped, name, "value is not a literal constant"}},
 				order: g.nextOrder(),
 			}
 		case kind == macroString:
