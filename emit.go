@@ -198,6 +198,7 @@ type enumDecl struct {
 	name   string
 	cname  string
 	typ    string // Go type name, e.g. "c.Int"
+	docstring string // Documentation comment text
 	values map[string]int64 // constant name -> value
 	notes  []note
 	order  int
@@ -276,7 +277,8 @@ func (g *generator) walkTU(tu *clang.TU) {
 						name:   g.rename.name(def.Spelling()),
 						cname:  def.Spelling(),
 						typ:    "c.Int",
-						values: map[string]int64{},
+						docstring: "",
+					values: map[string]int64{},
 						order:  g.nextOrder(),
 					}
 				}
@@ -998,6 +1000,12 @@ func (g *generator) emitEnums(buf *strings.Builder) {
 	for _, e := range sorted(g.enumDecls) {
 		buf.WriteString("\n")
 		emitNotes(buf, e.notes)
+		// Emit docstring as Go doc comment if present
+		if e.docstring != "" {
+			buf.WriteString("/** ")
+			buf.WriteString(e.docstring)
+			buf.WriteString(" */\n")
+		}
 		buf.WriteString("//so:extern ")
 		buf.WriteString(e.name)
 		buf.WriteString("\n")
