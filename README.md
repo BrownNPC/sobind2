@@ -15,9 +15,33 @@ Usually, the generated bindings are good enough to use as they are, without any 
 
 ## Installation
 
+`sobind` uses libclang through cgo, so it needs a C compiler and the libclang
+development headers and shared library.
+
 ```
+CGO_ENABLED=1 go install solod.dev/sobind@latest
+```
+
+Linux packages:
+
+- Fedora: `sudo dnf install clang-devel`
+- Debian/Ubuntu: `sudo apt install libclang-dev`
+- Arch: `sudo pacman -S clang`
+
+On macOS, install LLVM with Homebrew and point cgo at it:
+
+```
+brew install llvm
+export CGO_CFLAGS="-I$(brew --prefix llvm)/include"
+export CGO_LDFLAGS="-L$(brew --prefix llvm)/lib -lclang"
 go install solod.dev/sobind@latest
 ```
+
+If libclang's built-in include directory is not in a standard location, set
+`SOBIND_CLANG_RESOURCE_DIR` to the directory that contains `include/stdarg.h`,
+for example `/usr/lib/clang/22`.
+
+The wrapper is tested with libclang 22.1. Windows is not supported yet.
 
 ## Usage
 
@@ -123,6 +147,11 @@ Every note is a single line of the form `// sobind: <verb> <C name>, <reason>`, 
 - `skipped` — nothing is emitted for the C symbol. Declare it by hand if you need it.
 - `guessed` — the declaration is emitted, but not as C declares it. Check it before using it.
 - `inlined` — the function is emitted as C declares it, but the header defines it with the `inline` specifier alone (without `static` or `extern`). Such a definition provides no symbol of its own, so the call links only if the library carries one.
+
+Object-like macros are emitted when their value is a literal or an alias of
+another object-like macro. A macro whose value needs C constant folding, such as
+`#define LIMIT (MAX_SIZE - 1)`, is reported as skipped. Declare the value by
+hand if you need it.
 
 ## Examples
 

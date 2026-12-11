@@ -30,7 +30,7 @@ type Event struct {
 type Value struct {
 	num c.LongLong
 	real float64
-	str *c.Char
+	str *c.ConstChar
 }
 
 //so:extern union Slot

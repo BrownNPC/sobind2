@@ -3,9 +3,16 @@ package main
 import (
 	"strconv"
 	"strings"
-
-	cc "modernc.org/cc/v4"
 )
+
+// macroDef is an object-like macro definition. tokens is the replacement list,
+// with the macro name removed.
+type macroDef struct {
+	name   string
+	tokens []string
+	fnLike bool
+	file   string
+}
 
 // macroKind is what an object-like macro expands to.
 type macroKind int
@@ -20,31 +27,32 @@ const (
 
 // constPunct is the set of punctuators a constant expression may contain.
 // Any other punctuator (a comma, a brace, a stringize operator) means the
-// macro is not a constant, so the value cc computes for it is meaningless.
-var constPunct = map[rune]bool{
-	'(': true, ')': true, '?': true, ':': true,
-	'+': true, '-': true, '*': true, '/': true, '%': true,
-	'~': true, '&': true, '|': true, '^': true, '!': true, '<': true, '>': true,
-	rune(cc.LSH): true, rune(cc.RSH): true,
-	rune(cc.LEQ): true, rune(cc.GEQ): true, rune(cc.EQ): true, rune(cc.NEQ): true,
-	rune(cc.ANDAND): true, rune(cc.OROR): true,
+// macro is not a constant.
+var constPunct = map[string]bool{
+	"(": true, ")": true, "?": true, ":": true,
+	"+": true, "-": true, "*": true, "/": true, "%": true,
+	"~": true, "&": true, "|": true, "^": true, "!": true, "<": true, ">": true,
+	"<<": true, ">>": true,
+	"<=": true, ">=": true, "==": true, "!=": true,
+	"&&": true, "||": true,
 }
 
 // macroValue reports what sobind emits for an object-like macro. kind selects
 // the declaration: a numeric macro is a Solod constant and value is the Go
 // constant expression, a string macro is a C string variable and value is the
 // C text of the literals. reason says why sobind cannot express the value of
-// the macro. Everything is empty for a macro that is not a constant at all
-// (#define API extern).
-func macroValue(m *cc.Macro, macros map[string]*cc.Macro) (kind macroKind, value, reason string) {
+// the macro. Everything is empty for a macro that is not a constant at all.
+func macroValue(m *macroDef, macros map[string]*macroDef) (kind macroKind, value, reason string) {
 	kind = classifyMacro(m, macros, map[string]bool{})
 	switch kind {
 	case macroInt:
-		return kind, formatValue(m.Value()), ""
+		if text := intText(m, macros); text != "" {
+			return kind, text, ""
+		}
+		return kind, "", "the value is not a literal constant"
 	case macroFloat:
-		// cc evaluates a macro with the preprocessor's integer arithmetic,
-		// which turns every float into 0, so the source text is the only
-		// source of truth - and it only covers a single literal.
+		// C has float suffixes and exponents that Solod does not, so the
+		// literal text is normalized instead of evaluated.
 		if text := floatText(m, macros); text != "" {
 			return kind, text, ""
 		}
@@ -64,21 +72,19 @@ func macroValue(m *cc.Macro, macros map[string]*cc.Macro) (kind macroKind, value
 // classifyMacro reports what a macro expands to, following references to other
 // macros. A macro is a constant only if every token of the full expansion is a
 // literal, a constant expression punctuator, or another object-like macro.
-func classifyMacro(m *cc.Macro, macros map[string]*cc.Macro, seen map[string]bool) macroKind {
-	name := m.Name.SrcStr()
-	if seen[name] {
+func classifyMacro(m *macroDef, macros map[string]*macroDef, seen map[string]bool) macroKind {
+	if seen[m.name] {
 		return macroOther // cyclic reference
 	}
-	seen[name] = true
-	defer delete(seen, name)
+	seen[m.name] = true
+	defer delete(seen, m.name)
 
-	toks := m.ReplacementList()
-	if len(toks) == 0 {
+	if len(m.tokens) == 0 {
 		return macroOther
 	}
 
 	hasFloat, hasString, hasWide := false, false, false
-	for _, tok := range toks {
+	for _, tok := range m.tokens {
 		switch tokenKind(tok, macros, seen) {
 		case macroOther:
 			return macroOther
@@ -106,35 +112,54 @@ func classifyMacro(m *cc.Macro, macros map[string]*cc.Macro, seen map[string]boo
 }
 
 // tokenKind returns the kind a single token contributes to its macro, or
-// macroOther if the token means the macro is not a constant. A punctuator
-// contributes macroInt: it leaves the kind to the literals around it.
-func tokenKind(tok cc.Token, macros map[string]*cc.Macro, seen map[string]bool) macroKind {
-	switch rune(tok.Ch) {
-	case rune(cc.IDENTIFIER):
-		// A name that is not an object-like macro is a keyword, a cast, or an
-		// enum constant. cc computes a value for those too, but a wrong one.
-		ref := macros[tok.SrcStr()]
-		if ref == nil || ref.IsFnLike {
-			return macroOther
-		}
-		return classifyMacro(ref, macros, seen)
-	case rune(cc.PPNUMBER), rune(cc.INTCONST), rune(cc.FLOATCONST):
-		if isFloatLit(tok.SrcStr()) {
+// macroOther if the token means the macro is not a constant.
+func tokenKind(tok string, macros map[string]*macroDef, seen map[string]bool) macroKind {
+	switch {
+	case isWideStringLit(tok):
+		return macroWide
+	case strings.HasPrefix(tok, `"`):
+		return macroString
+	case strings.HasPrefix(tok, "'") || isWideCharLit(tok):
+		return macroInt
+	case isNumberLit(tok):
+		if isFloatLit(tok) {
 			return macroFloat
 		}
 		return macroInt
-	case rune(cc.CHARCONST), rune(cc.LONGCHARCONST):
-		return macroInt
-	case rune(cc.STRINGLITERAL):
-		return macroString
-	case rune(cc.LONGSTRINGLITERAL):
-		return macroWide
 	}
 
-	if constPunct[rune(tok.Ch)] {
+	if constPunct[tok] {
 		return macroInt
 	}
+	if ref := macros[tok]; ref != nil && !ref.fnLike {
+		return classifyMacro(ref, macros, seen)
+	}
 	return macroOther
+}
+
+// isNumberLit reports whether a token starts like a C numeric literal.
+func isNumberLit(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	c := tok[0]
+	if c >= '0' && c <= '9' {
+		return true
+	}
+	return c == '.' && len(tok) > 1 && tok[1] >= '0' && tok[1] <= '9'
+}
+
+func isWideStringLit(tok string) bool {
+	return strings.HasPrefix(tok, `L"`) ||
+		strings.HasPrefix(tok, `u"`) ||
+		strings.HasPrefix(tok, `U"`) ||
+		strings.HasPrefix(tok, `u8"`)
+}
+
+func isWideCharLit(tok string) bool {
+	return strings.HasPrefix(tok, `L'`) ||
+		strings.HasPrefix(tok, `u'`) ||
+		strings.HasPrefix(tok, `U'`)
 }
 
 // isFloatLit reports whether a preprocessing number is a float constant.
@@ -147,14 +172,54 @@ func isFloatLit(s string) bool {
 	return strings.ContainsAny(s, ".eE")
 }
 
-// floatText returns the Go literal for a macro that expands to a single float
+// intText returns the Go literal for a macro that expands to a single integer
 // constant, optionally signed, or "" for anything more complex.
-func floatText(m *cc.Macro, macros map[string]*cc.Macro) string {
+func intText(m *macroDef, macros map[string]*macroDef) string {
 	toks := resolveMacro(m, macros)
 
 	sign := ""
-	if len(toks) == 2 && (rune(toks[0].Ch) == '+' || rune(toks[0].Ch) == '-') {
-		sign = toks[0].SrcStr()
+	if len(toks) == 2 && (toks[0] == "+" || toks[0] == "-") {
+		sign = toks[0]
+		toks = toks[1:]
+	}
+	if len(toks) != 1 {
+		return ""
+	}
+
+	lit := toks[0]
+	if strings.HasPrefix(lit, "'") || isWideCharLit(lit) {
+		return ""
+	}
+	// C has integer suffixes (10U, 1L, 2ULL), Solod infers the type instead.
+	lit = strings.TrimRight(lit, "uUlL")
+	if lit == "" {
+		return ""
+	}
+
+	if sign == "-" {
+		v, err := strconv.ParseInt("-"+lit, 0, 64)
+		if err != nil {
+			return ""
+		}
+		return strconv.FormatInt(v, 10)
+	}
+	if v, err := strconv.ParseInt(lit, 0, 64); err == nil {
+		return strconv.FormatInt(v, 10)
+	}
+	if v, err := strconv.ParseUint(lit, 0, 64); err == nil {
+		return strconv.FormatUint(v, 10)
+	}
+	return ""
+}
+
+// floatText returns the Go literal for a macro that expands to a single float
+// constant, optionally signed, or "" for anything more complex.
+func floatText(m *macroDef, macros map[string]*macroDef) string {
+	toks := resolveMacro(m, macros)
+
+	sign := ""
+	if len(toks) == 2 && (toks[0] == "+" || toks[0] == "-") {
+		sign = toks[0]
 		toks = toks[1:]
 	}
 	if len(toks) != 1 {
@@ -162,7 +227,7 @@ func floatText(m *cc.Macro, macros map[string]*cc.Macro) string {
 	}
 
 	// C has a float suffix (0.5f, 1.0L), Solod infers the type instead.
-	lit := toks[0].SrcStr()
+	lit := toks[0]
 	if n := len(lit); n > 0 && strings.ContainsRune("fFlL", rune(lit[n-1])) {
 		lit = lit[:n-1]
 	}
@@ -179,50 +244,49 @@ func floatText(m *cc.Macro, macros map[string]*cc.Macro) string {
 // it, and the operators around the literal change the type: "abc" + 1 is still
 // a char*, but "abc" - "def" is an integer. Telling those apart takes a real
 // expression evaluator, so anything but literals is rejected.
-func stringText(m *cc.Macro, macros map[string]*cc.Macro) string {
+func stringText(m *macroDef, macros map[string]*macroDef) string {
 	toks := resolveMacro(m, macros)
 	if len(toks) == 0 {
 		return ""
 	}
 	parts := make([]string, len(toks))
 	for i, tok := range toks {
-		if rune(tok.Ch) != rune(cc.STRINGLITERAL) {
+		if !strings.HasPrefix(tok, `"`) {
 			return ""
 		}
-		parts[i] = tok.SrcStr()
+		parts[i] = tok
 	}
 	return strings.Join(parts, " ")
 }
 
 // resolveMacro returns the replacement list that carries the value of a macro,
 // following aliases (#define B A) and dropping redundant parentheses.
-func resolveMacro(m *cc.Macro, macros map[string]*cc.Macro) []cc.Token {
+func resolveMacro(m *macroDef, macros map[string]*macroDef) []string {
 	seen := map[string]bool{}
-	toks := m.ReplacementList()
+	toks := m.tokens
 	for {
 		toks = unparen(toks)
-		if len(toks) != 1 || rune(toks[0].Ch) != rune(cc.IDENTIFIER) {
+		if len(toks) != 1 {
 			return toks
 		}
-		name := toks[0].SrcStr()
-		ref := macros[name]
-		if ref == nil || seen[name] {
+		ref := macros[toks[0]]
+		if ref == nil || ref.fnLike || seen[ref.name] {
 			return toks
 		}
-		seen[name] = true
-		toks = ref.ReplacementList()
+		seen[ref.name] = true
+		toks = ref.tokens
 	}
 }
 
 // unparen drops the parentheses that wrap the whole token list.
-func unparen(toks []cc.Token) []cc.Token {
-	for len(toks) >= 2 && rune(toks[0].Ch) == '(' && rune(toks[len(toks)-1].Ch) == ')' {
+func unparen(toks []string) []string {
+	for len(toks) >= 2 && toks[0] == "(" && toks[len(toks)-1] == ")" {
 		depth := 0
 		for _, tok := range toks[:len(toks)-1] {
-			switch rune(tok.Ch) {
-			case '(':
+			switch tok {
+			case "(":
 				depth++
-			case ')':
+			case ")":
 				depth--
 			}
 			if depth == 0 {

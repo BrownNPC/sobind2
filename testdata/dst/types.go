@@ -50,7 +50,7 @@ type Buf struct {
 	data *uint8
 	size uint64
 	name *c.Char
-	label *c.Char
+	label *c.ConstChar
 	user any
 	nums [4]int32
 }

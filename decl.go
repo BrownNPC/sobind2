@@ -54,11 +54,12 @@ func (d funcTypeDecl) names() (string, string) { return d.cname, d.name }
 // structDecl is a C struct or union. Both map to a Go struct: an extern type
 // only names the C layout, it does not define it.
 type structDecl struct {
-	name   string
-	cname  string      // C name, "struct Foo" for a type with no typedef
-	fields []fieldDecl // nil means opaque
-	notes  []note
-	order  int
+	name    string
+	cname   string      // C name, "struct Foo" for a type with no typedef
+	fields  []fieldDecl // nil means opaque
+	notes   []note
+	order   int
+	filling bool // fields are being resolved; break a recursive reference
 }
 
 func (d structDecl) ordinal() int            { return d.order }

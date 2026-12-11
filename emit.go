@@ -3,11 +3,13 @@ package main
 import (
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
-	cc "modernc.org/cc/v4"
+	"solod.dev/sobind/internal/clang"
 )
 
 // Options control the emitted Go source.
@@ -24,31 +26,23 @@ type Options struct {
 
 // Emit parses C header files and returns a Go source file with so:extern declarations.
 func Emit(paths []string, opts Options) ([]byte, error) {
-	cfg, err := cc.NewConfig("", "")
-	if err != nil {
-		return nil, fmt.Errorf("cc config: %w", err)
-	}
-	cfg.Header = true
-	cfg.EvalAllMacros = true
-	// Headers of a library are often included by their install path
-	// (<SDL3/SDL_atomic.h>), so search the extra directories first.
-	cfg.IncludePaths = append(slices.Clone(opts.Includes), cfg.IncludePaths...)
-	cfg.SysIncludePaths = append(slices.Clone(opts.Includes), cfg.SysIncludePaths...)
+	index := clang.NewIndex()
+	defer index.Dispose()
 
-	sources := []cc.Source{
-		{Name: "<predefined>", Value: cfg.Predefined},
-		{Name: "<builtin>", Value: cc.Builtin},
-	}
-	if len(opts.Define) > 0 {
-		sources = append(sources, cc.Source{Name: "<defines>", Value: defineSource(opts.Define)})
-	}
-	for _, p := range paths {
-		sources = append(sources, cc.Source{Name: p})
-	}
-
-	ast, err := cc.Translate(cfg, sources)
+	tu, err := index.Parse("sobind-input.c", includeSource(paths), clangArgs(opts))
 	if err != nil {
-		return nil, fmt.Errorf("cc translate: %w", err)
+		return nil, err
+	}
+	defer tu.Dispose()
+
+	var diagnostics []string
+	for _, d := range tu.Diagnostics() {
+		if d.Severity >= clang.SeverityError {
+			diagnostics = append(diagnostics, d.Message)
+		}
+	}
+	if len(diagnostics) > 0 {
+		return nil, fmt.Errorf("libclang: %s", strings.Join(diagnostics, "\n"))
 	}
 
 	allowed := make(map[string]bool, len(paths))
@@ -78,14 +72,15 @@ func Emit(paths []string, opts Options) ([]byte, error) {
 		allowed:   allowed,
 		scope:     scope,
 		structs:   make(map[string]*structDecl),
-		enums:     make(map[string]bool),
 		consts:    make(map[string]constDecl),
 		funcs:     make(map[string]*funcDecl),
 		vars:      make(map[string]*varDecl),
 		funcTypes: make(map[string]funcTypeDecl),
+		macros:    make(map[string]*macroDef),
 	}
 
-	g.walkAST(ast)
+	g.walkTU(tu)
+	g.walkMacros()
 	g.dropExcluded()
 	if err := g.checkNames(); err != nil {
 		return nil, err
@@ -93,20 +88,84 @@ func Emit(paths []string, opts Options) ([]byte, error) {
 	return g.emit(), nil
 }
 
-// defineSource turns the -D options into a C source with #define lines, parsed
-// before the headers. As with the C compiler, 'name=value' sets name to value,
-// and just 'name' sets it to 1. These macros are not part of any header, so
-// they are never emitted as constants.
-func defineSource(defines []string) string {
+// includeSource builds the synthetic translation unit: every named header is
+// included in order, so declarations and macros see the same include order as
+// the C compiler would.
+func includeSource(paths []string) string {
 	var buf strings.Builder
-	for _, d := range defines {
-		name, value, ok := strings.Cut(d, "=")
-		if !ok {
-			value = "1"
+	for _, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			abs = p
 		}
-		fmt.Fprintf(&buf, "#define %s %s\n", name, value)
+		fmt.Fprintf(&buf, "#include %s\n", strconv.Quote(abs))
 	}
 	return buf.String()
+}
+
+// clangArgs converts the sobind options into libclang command-line arguments.
+func clangArgs(opts Options) []string {
+	args := []string{"-x", "c", "-fno-color-diagnostics"}
+	if dir := resourceDir(); dir != "" {
+		args = append(args, "-resource-dir="+dir)
+	}
+	for _, dir := range opts.Includes {
+		args = append(args, "-I"+dir)
+	}
+	for _, d := range opts.Define {
+		args = append(args, "-D"+d)
+	}
+	return args
+}
+
+// resourceDir finds the clang built-in include directory. libclang does not
+// always know the directory it was installed with, and without it the headers
+// that include <stdarg.h> or <stddef.h> fail to parse. SOBIND_CLANG_RESOURCE_DIR
+// overrides the search.
+func resourceDir() string {
+	if dir := os.Getenv("SOBIND_CLANG_RESOURCE_DIR"); dir != "" {
+		return dir
+	}
+
+	version := ""
+	for _, field := range strings.Fields(clang.Version()) {
+		if field[0] >= '0' && field[0] <= '9' {
+			version = field
+			break
+		}
+	}
+	if version == "" {
+		return ""
+	}
+	major := version
+	if i := strings.IndexByte(major, '.'); i >= 0 {
+		major = major[:i]
+	}
+
+	var candidates []string
+	add := func(base string, versions ...string) {
+		for _, v := range versions {
+			candidates = append(candidates, filepath.Join(base, v))
+		}
+	}
+	for _, base := range []string{"/usr/lib/clang", "/usr/local/lib/clang", "/lib/clang"} {
+		add(base, version, major)
+	}
+	for _, base := range []string{
+		"/usr/lib/llvm-" + major + "/lib/clang",
+		"/usr/local/opt/llvm/lib/clang",
+		"/opt/homebrew/opt/llvm/lib/clang",
+		"/Library/Developer/CommandLineTools/usr/lib/clang",
+		"/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang",
+	} {
+		add(base, version, major)
+	}
+	for _, dir := range candidates {
+		if _, err := os.Stat(filepath.Join(dir, "include", "stdarg.h")); err == nil {
+			return dir
+		}
+	}
+	return ""
 }
 
 var goReserved = map[string]bool{
@@ -125,11 +184,11 @@ type generator struct {
 	allowed   map[string]bool
 	scope     []string
 	structs   map[string]*structDecl
-	enums     map[string]bool
 	consts    map[string]constDecl
 	funcs     map[string]*funcDecl
 	vars      map[string]*varDecl
 	funcTypes map[string]funcTypeDecl
+	macros    map[string]*macroDef
 	order     int
 }
 
@@ -162,162 +221,207 @@ func underDir(dir, path string) bool {
 // isAggregateAllowed reports whether a struct or union belongs to the binding.
 // Types declared by the allowed headers are written out in full, types from
 // other headers (like FILE from stdio.h) stay opaque.
-func (g *generator) isAggregateAllowed(td *cc.Declarator, tag cc.Token) bool {
-	if td != nil && g.isAllowed(td.Position().Filename) {
-		return true
-	}
-	return tag.SrcStr() != "" && g.isAllowed(tag.Position().Filename)
+func (g *generator) isAggregateAllowed(c clang.Cursor) bool {
+	return g.isAllowed(c.Location().File)
 }
 
-func (g *generator) walkAST(ast *cc.AST) {
-	for tu := ast.TranslationUnit; tu != nil; tu = tu.TranslationUnit {
-		ed := tu.ExternalDeclaration
-		switch ed.Case {
-		case cc.ExternalDeclarationDecl:
-			g.walkDeclaration(ed.Declaration)
-		case cc.ExternalDeclarationFuncDef:
-			g.walkFuncDef(ed.FunctionDefinition)
+func (g *generator) walkTU(tu *clang.TU) {
+	// A record declared inside a typedef is represented twice by libclang: a
+	// StructDecl/UnionDecl and a TypedefDecl. Let the typedef own it, so the
+	// typedef name (not the tag) becomes the Solod type name.
+	typedefRecords := g.typedefRecords(tu)
+
+	tu.Cursor().Visit(func(c clang.Cursor) clang.Visit {
+		switch c.Kind() {
+		case clang.CursorMacroDefinition:
+			g.addMacro(c)
+		case clang.CursorStructDecl, clang.CursorUnionDecl:
+			// A forward declaration has no fields; the typedef that names it or
+			// the definition that follows registers the type with the right C
+			// name. A use of an undefined tag registers it as opaque.
+			if !c.IsDefinition() || typedefRecords[c.Hash()] {
+				return clang.VisitContinue
+			}
+			if !g.isAllowed(c.Location().File) || c.Spelling() == "" || c.IsAnonymous() {
+				return clang.VisitContinue
+			}
+			keyword := "struct"
+			if c.Kind() == clang.CursorUnionDecl {
+				keyword = "union"
+			}
+			g.addStruct(c.Spelling(), keyword+" "+c.Spelling(), c)
+		case clang.CursorEnumDecl:
+			if !g.isAllowed(c.Location().File) {
+				return clang.VisitContinue
+			}
+			g.addEnumConsts(c)
+		case clang.CursorTypedefDecl:
+			if !g.isAllowed(c.Location().File) {
+				return clang.VisitContinue
+			}
+			g.walkTypedef(c)
+		case clang.CursorFunctionDecl:
+			if !g.isAllowed(c.Location().File) {
+				return clang.VisitContinue
+			}
+			g.walkFunction(c)
+		case clang.CursorVarDecl:
+			if !g.isAllowed(c.Location().File) || c.StorageClass() == clang.StorageStatic {
+				return clang.VisitContinue
+			}
+			name := c.Spelling()
+			if name == "" {
+				return clang.VisitContinue
+			}
+			g.addVar(name, c.Type())
 		}
-	}
-	g.walkMacros(ast.Macros)
+		return clang.VisitContinue
+	})
 }
 
-func (g *generator) walkDeclaration(decl *cc.Declaration) {
-	if decl == nil || decl.Case != cc.DeclarationDecl {
-		return
-	}
-
-	// Check for standalone struct/enum typedefs or tags with no declarators.
-	if decl.InitDeclaratorList == nil {
-		// Could be a bare "struct Foo { ... };" or "enum Color { ... };"
-		g.walkDeclSpecTypes(decl.DeclarationSpecifiers)
-		return
-	}
-
-	for idl := decl.InitDeclaratorList; idl != nil; idl = idl.InitDeclaratorList {
-		id := idl.InitDeclarator
-		if id == nil || id.Declarator == nil {
-			continue
+// typedefRecords returns the hashes of record definitions that a typedef names.
+func (g *generator) typedefRecords(tu *clang.TU) map[uint32]bool {
+	out := map[uint32]bool{}
+	tu.Cursor().Visit(func(c clang.Cursor) clang.Visit {
+		if c.Kind() != clang.CursorTypedefDecl || !g.isAllowed(c.Location().File) {
+			return clang.VisitContinue
 		}
-		d := id.Declarator
-
-		if d.IsStatic() || d.IsInline() {
-			continue
+		ct := c.TypedefUnderlyingType().Canonical()
+		if ct.Kind() != clang.TypeRecord {
+			return clang.VisitContinue
 		}
-
-		pos := d.Position().Filename
-		if !g.isAllowed(pos) {
-			continue
+		cur := ct.DeclarationCursor()
+		if def := cur.Definition(); isRecordCursor(def) {
+			cur = def
 		}
-
-		if d.IsTypename() {
-			g.walkTypedef(d)
-			continue
+		if isRecordCursor(cur) {
+			out[cur.Hash()] = true
 		}
-
-		name := d.Name()
-		if name == "" {
-			continue
-		}
-
-		t := d.Type()
-		if ft, ok := t.(*cc.FunctionType); ok {
-			g.addFunc(name, ft, false)
-		} else {
-			g.addVar(name, t)
-		}
-	}
+		return clang.VisitContinue
+	})
+	return out
 }
 
-func (g *generator) walkDeclSpecTypes(ds *cc.DeclarationSpecifiers) {
-	if ds == nil {
-		return
-	}
-
-	pos := ds.Position().Filename
-	if !g.isAllowed(pos) {
-		return
-	}
-
-	t := ds.Type()
-	if t == nil {
-		return
-	}
-
-	switch ut := t.(type) {
-	case *cc.StructType:
-		tag := ut.Tag()
-		if tag.SrcStr() != "" {
-			g.addStruct(tag.SrcStr(), ut)
+// paramNames returns the parameter names declared under a cursor. A typedef of
+// a function pointer has them as children, and libclang keeps the names even
+// though the function type itself does not.
+func paramNames(c clang.Cursor) []string {
+	var names []string
+	c.Visit(func(child clang.Cursor) clang.Visit {
+		if child.Kind() == clang.CursorParmDecl {
+			names = append(names, child.Spelling())
 		}
-	case *cc.UnionType:
-		tag := ut.Tag()
-		if tag.SrcStr() != "" {
-			g.addUnion(tag.SrcStr(), ut)
-		}
-	case *cc.EnumType:
-		tag := ut.Tag()
-		name := tag.SrcStr()
-		if name == "" {
-			name = "<anon>"
-		}
-		if !g.enums[name] {
-			g.enums[name] = true
-			g.addEnumConsts(ut)
-		}
-	}
+		return clang.VisitContinue
+	})
+	return names
 }
 
-func (g *generator) walkTypedef(d *cc.Declarator) {
-	name := d.Name()
+func (g *generator) walkTypedef(c clang.Cursor) {
+	name := c.Spelling()
 	if name == "" || strings.HasPrefix(name, "_") {
 		return
 	}
+	t := c.TypedefUnderlyingType()
+	ct := t.Canonical()
 
-	t := d.Type()
-
-	switch ut := t.(type) {
-	case *cc.StructType:
-		g.addStruct(name, ut)
-	case *cc.UnionType:
-		g.addUnion(name, ut)
-	case *cc.EnumType:
-		if !g.enums[name] {
-			g.enums[name] = true
-			g.addEnumConsts(ut)
+	switch ct.Kind() {
+	case clang.TypeRecord:
+		cur := ct.DeclarationCursor()
+		if def := cur.Definition(); isRecordCursor(def) {
+			cur = def
 		}
-	case *cc.PointerType:
+		if cur.Kind() == clang.CursorUnionDecl {
+			g.addUnion(name, name, cur)
+		} else {
+			g.addStruct(name, name, cur)
+		}
+	case clang.TypeEnum:
+		cur := ct.DeclarationCursor()
+		if def := cur.Definition(); def.Kind() == clang.CursorEnumDecl {
+			cur = def
+		}
+		g.addEnumConsts(cur)
+	case clang.TypePointer, clang.TypeFunctionProto, clang.TypeFunctionNoProto:
 		// Function pointer typedefs like typedef int (*callback)(void*,int).
-		elem := ut.Elem()
-		if elem.Kind() == cc.Function {
-			if ft, ok := elem.(*cc.FunctionType); ok {
-				// mapFuncPtrType registers the types it walks, so call it
-				// even when the typedef is already known.
-				sig, reason := g.mapFuncPtrType(ft)
-				if _, exists := g.funcTypes[name]; !exists {
-					td := funcTypeDecl{
-						name:  g.rename.name(name),
-						cname: name,
-						sig:   sig,
-						order: g.nextOrder(),
-					}
-					if reason != "" {
-						n := note{noteSkipped, name, reason}
-						td.notes = append(td.notes, n)
-					}
-					g.funcTypes[name] = td
-				}
+		elem := t
+		if ct.Kind() == clang.TypePointer || t.Kind() == clang.TypePointer {
+			if t.Kind() == clang.TypePointer {
+				elem = t.Pointee()
+			} else {
+				elem = ct.Pointee()
 			}
+		}
+		ec := elem.Canonical()
+		if ec.Kind() != clang.TypeFunctionProto && ec.Kind() != clang.TypeFunctionNoProto {
+			// Other pointer typedefs like typedef struct Foo* FooRef - skip,
+			// the struct itself will be handled separately.
 			return
 		}
-		// Other pointer typedefs like typedef struct Foo* FooRef - skip,
-		// the struct itself will be handled separately.
+		// Keep the parameter typedefs as written: canonicalizing the function
+		// type would replace a typedef name with the tag it names.
+		ft := ec
+		if elem.Kind() == clang.TypeFunctionProto || elem.Kind() == clang.TypeFunctionNoProto {
+			ft = elem
+		}
+		// mapFuncPtrType registers the types it walks, so call it
+		// even when the typedef is already known.
+		sig, reason := g.mapFuncPtrType(ft, paramNames(c))
+		if _, exists := g.funcTypes[name]; !exists {
+			td := funcTypeDecl{
+				name:  g.rename.name(name),
+				cname: name,
+				sig:   sig,
+				order: g.nextOrder(),
+			}
+			if reason != "" {
+				n := note{noteSkipped, name, reason}
+				td.notes = append(td.notes, n)
+			}
+			g.funcTypes[name] = td
+		}
+	}
+}
+
+func (g *generator) walkFunction(c clang.Cursor) {
+	name := c.Spelling()
+	if name == "" || strings.HasPrefix(name, "_") || c.IsInvalidDeclaration() {
+		return
+	}
+
+	storage := c.StorageClass()
+	inlined := c.IsFunctionInlined()
+	if !c.IsDefinition() && (inlined || storage == clang.StorageStatic) {
+		return
+	}
+
+	inline := c.IsDefinition() && inlined && storage != clang.StorageStatic && storage != clang.StorageExtern
+	g.addFunc(name, c, inline)
+}
+
+func (g *generator) addMacro(c clang.Cursor) {
+	name := c.Spelling()
+	if name == "" {
+		return
+	}
+	toks := c.Tokens()
+	if len(toks) > 0 && toks[0].Spelling == name {
+		toks = toks[1:]
+	}
+	spellings := make([]string, len(toks))
+	for i, tok := range toks {
+		spellings[i] = tok.Spelling
+	}
+	g.macros[name] = &macroDef{
+		name:   name,
+		tokens: spellings,
+		fnLike: c.IsMacroFunctionLike(),
+		file:   c.Location().File,
 	}
 }
 
 // addVar registers a C global variable. A variable of a type sobind cannot map
 // is not emitted, and keeps a note in its place.
-func (g *generator) addVar(name string, t cc.Type) {
+func (g *generator) addVar(name string, t clang.Type) {
 	if _, exists := g.vars[name]; exists {
 		return
 	}
@@ -335,37 +439,41 @@ func (g *generator) addVar(name string, t cc.Type) {
 }
 
 // addStruct registers a struct and returns its Solod name.
-func (g *generator) addStruct(name string, st *cc.StructType) string {
+func (g *generator) addStruct(name, cname string, cur clang.Cursor) string {
 	if sd, exists := g.structs[name]; exists {
+		if !sd.filling && sd.fields == nil && len(sd.notes) == 0 && cur.IsDefinition() {
+			g.fillStruct(sd, cur)
+		}
 		return sd.name
 	}
 
 	// Register before resolving fields to break self-referential cycles.
-	cname := externName(name, "struct", st.Typedef())
 	sd := &structDecl{
 		name:  g.rename.name(cname),
 		cname: cname,
 		order: g.nextOrder(),
 	}
 	g.structs[name] = sd
-	g.fillStruct(sd, st)
+	g.fillStruct(sd, cur)
 	return sd.name
 }
 
 // addUnion registers a union and returns its Solod name.
-func (g *generator) addUnion(name string, ut *cc.UnionType) string {
+func (g *generator) addUnion(name, cname string, cur clang.Cursor) string {
 	if sd, exists := g.structs[name]; exists {
+		if !sd.filling && sd.fields == nil && len(sd.notes) == 0 && cur.IsDefinition() {
+			g.fillStruct(sd, cur)
+		}
 		return sd.name
 	}
 
-	cname := externName(name, "union", ut.Typedef())
 	sd := &structDecl{
 		name:  g.rename.name(cname),
 		cname: cname,
 		order: g.nextOrder(),
 	}
 	g.structs[name] = sd
-	g.fillUnion(sd, ut)
+	g.fillStruct(sd, cur)
 	return sd.name
 }
 
@@ -373,70 +481,59 @@ func (g *generator) addUnion(name string, ut *cc.UnionType) string {
 // The twin repeats the fields of the base struct under the C name with a const
 // modifier. A Solod function passed as a C callback needs the twin to keep the
 // const of a pointer parameter.
-func (g *generator) addConstStruct(name string, st *cc.StructType) string {
+func (g *generator) addConstStruct(name, cname string, cur clang.Cursor) string {
 	key := constKey(name)
 	if sd, exists := g.structs[key]; exists {
 		return sd.name
 	}
 
 	// Register before resolving fields to break self-referential cycles.
-	cname := externName(name, "struct", st.Typedef())
 	sd := &structDecl{
 		name:  g.rename.constName(cname),
 		cname: "const " + cname,
 		order: g.nextOrder(),
 	}
 	g.structs[key] = sd
-	g.fillStruct(sd, st)
+	g.fillStruct(sd, cur)
 	return sd.name
 }
 
 // addConstUnion registers the const twin of a union and returns its Solod name.
-func (g *generator) addConstUnion(name string, ut *cc.UnionType) string {
+func (g *generator) addConstUnion(name, cname string, cur clang.Cursor) string {
 	key := constKey(name)
 	if sd, exists := g.structs[key]; exists {
 		return sd.name
 	}
 
-	cname := externName(name, "union", ut.Typedef())
 	sd := &structDecl{
 		name:  g.rename.constName(cname),
 		cname: "const " + cname,
 		order: g.nextOrder(),
 	}
 	g.structs[key] = sd
-	g.fillUnion(sd, ut)
+	g.fillStruct(sd, cur)
 	return sd.name
 }
 
-// fillStruct resolves the fields of a struct into sd,
+// fillStruct resolves the fields of a struct or union into sd,
 // or leaves sd opaque with a note saying why.
-func (g *generator) fillStruct(sd *structDecl, st *cc.StructType) {
+func (g *generator) fillStruct(sd *structDecl, cur clang.Cursor) {
+	sd.filling = true
+	defer func() { sd.filling = false }()
 	switch {
-	case !g.isAggregateAllowed(st.Typedef(), st.Tag()):
+	case !g.isAggregateAllowed(cur):
 		n := note{noteOpaque, sd.cname, "declared outside the binding"}
 		sd.notes = append(sd.notes, n)
-	case st.HasFlexibleArrayMember():
+	case hasFlexibleArrayMember(cur):
 		n := note{noteOpaque, sd.cname, "has a flexible array member"}
 		sd.notes = append(sd.notes, n)
 	default:
-		g.fillFields(sd, st)
+		g.fillFields(sd, cur)
 	}
 }
 
-// fillUnion resolves the fields of a union into sd,
-// or leaves sd opaque with a note saying why.
-func (g *generator) fillUnion(sd *structDecl, ut *cc.UnionType) {
-	if !g.isAggregateAllowed(ut.Typedef(), ut.Tag()) {
-		n := note{noteOpaque, sd.cname, "declared outside the binding"}
-		sd.notes = append(sd.notes, n)
-		return
-	}
-	g.fillFields(sd, ut)
-}
-
-func (g *generator) fillFields(sd *structDecl, at aggregate) {
-	fields, reason := g.mapFields(at)
+func (g *generator) fillFields(sd *structDecl, cur clang.Cursor) {
+	fields, reason := g.mapFields(cur)
 	sd.fields = fields
 	if reason != "" {
 		n := note{noteOpaque, sd.cname, reason}
@@ -450,45 +547,53 @@ func constKey(name string) string {
 	return "const " + name
 }
 
-// externName returns the C name of a struct or union. A typedef name stands on
-// its own, a tag needs the "struct" or "union" keyword at every use in C.
-func externName(name, keyword string, td *cc.Declarator) string {
-	if td != nil && td.Name() == name {
-		return name
+func hasFlexibleArrayMember(cur clang.Cursor) bool {
+	if !cur.IsDefinition() {
+		return false
 	}
-	return keyword + " " + name
-}
-
-// aggregate is the part of the C struct and union APIs used for field mapping.
-type aggregate interface {
-	IsIncomplete() bool
-	NumFields() int
-	FieldByIndex(i int) *cc.Field
+	var last clang.Type
+	cur.Visit(func(c clang.Cursor) clang.Visit {
+		if c.Kind() == clang.CursorFieldDecl {
+			last = c.Type()
+		}
+		return clang.VisitContinue
+	})
+	return last.Canonical().Kind() == clang.TypeIncompleteArray
 }
 
 // mapFields maps the fields of a struct or union. A field it cannot map makes
 // the whole type opaque: the Solod side keeps the C layout only as long as no
 // field lies about it. reason says why the type is opaque, and is empty when
-// the fields are complete, or when the C type is incomplete and has no fields
-// to map in the first place.
-func (g *generator) mapFields(at aggregate) (fields []fieldDecl, reason string) {
-	if at.IsIncomplete() {
+// the C type is incomplete and has no fields to map in the first place.
+func (g *generator) mapFields(cur clang.Cursor) (fields []fieldDecl, reason string) {
+	if !cur.IsDefinition() {
 		return nil, ""
 	}
 
-	n := at.NumFields()
-	for i := range n {
-		f := at.FieldByIndex(i)
-		if f.IsBitfield() {
-			return nil, fmt.Sprintf("field %s is a bitfield", f.Name())
+	cur.Visit(func(f clang.Cursor) clang.Visit {
+		if f.Kind() == clang.CursorStructDecl || f.Kind() == clang.CursorUnionDecl {
+			if f.IsAnonymousRecordDecl() {
+				reason = "has an unnamed field"
+				return clang.VisitBreak
+			}
+			return clang.VisitContinue
 		}
-		cname := f.Name()
+		if f.Kind() != clang.CursorFieldDecl {
+			return clang.VisitContinue
+		}
+		if f.IsBitField() {
+			reason = fmt.Sprintf("field %s is a bitfield", f.Spelling())
+			return clang.VisitBreak
+		}
+		cname := f.Spelling()
 		if cname == "" {
-			return nil, "has an unnamed field"
+			reason = "has an unnamed field"
+			return clang.VisitBreak
 		}
 		goType := g.mapType(f.Type())
 		if goType == "" {
-			return nil, fieldReason(f)
+			reason = g.fieldReason(f)
+			return clang.VisitBreak
 		}
 		name := g.rename.name(cname)
 		if goReserved[name] {
@@ -496,6 +601,10 @@ func (g *generator) mapFields(at aggregate) (fields []fieldDecl, reason string) 
 			name += "_"
 		}
 		fields = append(fields, fieldDecl{name: name, cname: cname, typ: goType})
+		return clang.VisitContinue
+	})
+	if reason != "" {
+		return nil, reason
 	}
 	return fields, ""
 }
@@ -503,61 +612,53 @@ func (g *generator) mapFields(at aggregate) (fields []fieldDecl, reason string) 
 // fieldReason says why a field type could not be mapped. A struct or union
 // declared inside the field has no name to refer to it by, which is the common
 // case; anything else is reported as it is.
-func fieldReason(f *cc.Field) string {
-	kind := ""
-	switch t := f.Type().(type) {
-	case *cc.StructType:
-		if aggregateName(t.Typedef(), t.Tag()) == "" {
-			kind = "struct"
-		}
-	case *cc.UnionType:
-		if aggregateName(t.Typedef(), t.Tag()) == "" {
-			kind = "union"
+func (g *generator) fieldReason(f clang.Cursor) string {
+	t := f.Type()
+	ct := t.Canonical()
+	if ct.Kind() == clang.TypeRecord {
+		name, _, cur := g.recordInfo(t)
+		if name == "" {
+			kind := "struct"
+			if cur.Kind() == clang.CursorUnionDecl {
+				kind = "union"
+			}
+			return fmt.Sprintf("field %s has an anonymous %s type", f.Spelling(), kind)
 		}
 	}
-	if kind != "" {
-		return fmt.Sprintf("field %s has an anonymous %s type", f.Name(), kind)
-	}
-	return fmt.Sprintf("field %s has an unmappable type", f.Name())
+	return fmt.Sprintf("field %s has an unmappable type", f.Spelling())
 }
 
-func (g *generator) addEnumConsts(et *cc.EnumType) {
-	for _, e := range et.Enumerators() {
-		name := e.Token.SrcStr()
+func (g *generator) addEnumConsts(cur clang.Cursor) {
+	if cur.Kind() != clang.CursorEnumDecl {
+		return
+	}
+	cur.Visit(func(e clang.Cursor) clang.Visit {
+		if e.Kind() != clang.CursorEnumConstantDecl {
+			return clang.VisitContinue
+		}
+		name := e.Spelling()
 		if strings.HasPrefix(name, "_") {
-			continue
+			return clang.VisitContinue
 		}
 		if _, exists := g.consts[name]; exists {
-			continue
+			return clang.VisitContinue
 		}
-		cd := constDecl{
+		signed, unsigned := e.EnumValue()
+		value := strconv.FormatUint(unsigned, 10)
+		if signed < 0 {
+			value = strconv.FormatInt(signed, 10)
+		}
+		g.consts[name] = constDecl{
 			name:  g.rename.name(name),
 			cname: name,
-			value: formatValue(e.Value()),
+			value: value,
 			order: g.nextOrder(),
 		}
-		if cd.value == "" {
-			n := note{noteSkipped, name, "the value is not an integer or a string"}
-			cd.notes = append(cd.notes, n)
-		}
-		g.consts[name] = cd
-	}
+		return clang.VisitContinue
+	})
 }
 
-func formatValue(v cc.Value) string {
-	switch v := v.(type) {
-	case cc.Int64Value:
-		return fmt.Sprintf("%d", int64(v))
-	case cc.UInt64Value:
-		return fmt.Sprintf("%d", uint64(v))
-	case cc.StringValue:
-		return fmt.Sprintf("%q", string(v))
-	default:
-		return ""
-	}
-}
-
-func (g *generator) addFunc(name string, ft *cc.FunctionType, inline bool) {
+func (g *generator) addFunc(name string, cur clang.Cursor, inline bool) {
 	if _, exists := g.funcs[name]; exists {
 		return
 	}
@@ -565,10 +666,14 @@ func (g *generator) addFunc(name string, ft *cc.FunctionType, inline bool) {
 		return
 	}
 
-	params, guessed := g.mapParams(ft)
+	ft := cur.Type()
+	if ft.Kind() != clang.TypeFunctionProto && ft.Kind() != clang.TypeFunctionNoProto {
+		ft = ft.Canonical()
+	}
+	params, guessed := g.mapParams(cur, ft)
 	result := ""
-	rt := ft.Result()
-	if rt != nil && rt.Kind() != cc.Void {
+	rt := ft.ResultType()
+	if rt.Kind() != clang.TypeVoid {
 		result = g.mapType(rt)
 		if result == "" {
 			guessed = append(guessed, "the result type is unmappable, so the function returns nothing")
@@ -604,21 +709,35 @@ func funcNotes(name string, inline bool, guessed []string) []note {
 
 // mapParams maps the parameters of a function. guessed lists the parameters
 // sobind could not map, which fall back to the any type.
-func (g *generator) mapParams(ft *cc.FunctionType) (params []paramDecl, guessed []string) {
-	ccParams := ft.Parameters()
-	if len(ccParams) == 1 && ccParams[0].Type().Kind() == cc.Void {
+func (g *generator) mapParams(cur clang.Cursor, ft clang.Type) (params []paramDecl, guessed []string) {
+	var names []string
+	cur.Visit(func(c clang.Cursor) clang.Visit {
+		if c.Kind() == clang.CursorParmDecl {
+			names = append(names, c.Spelling())
+		}
+		return clang.VisitContinue
+	})
+
+	n := ft.NumArgTypes()
+	if n < 0 {
+		n = 0
+	}
+	if n == 1 && ft.ArgType(0).Canonical().Kind() == clang.TypeVoid {
 		return nil, nil
 	}
 
-	for i, p := range ccParams {
-		name := p.Name()
+	for i := range n {
+		name := ""
+		if i < len(names) {
+			name = names[i]
+		}
 		if name == "" {
 			name = fmt.Sprintf("arg%d", i)
 		}
 		if goReserved[name] {
 			name += "_"
 		}
-		goType := g.mapType(p.Type())
+		goType := g.mapParamType(ft.ArgType(i))
 		if goType == "" {
 			goType = "any"
 			guessed = append(guessed, fmt.Sprintf("param %s has an unmappable type, mapped to any", name))
@@ -633,40 +752,12 @@ func (g *generator) mapParams(ft *cc.FunctionType) (params []paramDecl, guessed 
 	return params, guessed
 }
 
-func (g *generator) walkFuncDef(fd *cc.FunctionDefinition) {
-	if fd == nil || fd.Declarator == nil {
-		return
-	}
-	d := fd.Declarator
-	pos := d.Position().Filename
-	if !g.isAllowed(pos) {
-		return
-	}
-	name := d.Name()
-	if name == "" || strings.HasPrefix(name, "_") {
-		return
-	}
-
-	t := d.Type()
-	ft, ok := t.(*cc.FunctionType)
-	if !ok {
-		return
-	}
-
-	// A definition in a header is callable from every file that includes the
-	// header, except for a plain inline one: it provides no symbol of its own,
-	// so the linked library has to carry one. static and extern definitions
-	// both provide a symbol, so only inline alone is worth a note.
-	inline := d.IsInline() && !d.IsStatic() && !d.IsExtern()
-	g.addFunc(name, ft, inline)
-}
-
-func (g *generator) walkMacros(macros map[string]*cc.Macro) {
+func (g *generator) walkMacros() {
 	// Sort macro names for deterministic output order.
-	names := slices.Sorted(maps.Keys(macros))
+	names := slices.Sorted(maps.Keys(g.macros))
 	for _, name := range names {
-		m := macros[name]
-		if m.IsFnLike {
+		m := g.macros[name]
+		if m.fnLike {
 			continue
 		}
 		if strings.HasPrefix(name, "_") {
@@ -678,13 +769,11 @@ func (g *generator) walkMacros(macros map[string]*cc.Macro) {
 		if _, exists := g.vars[name]; exists {
 			continue
 		}
-
-		pos := m.Position().Filename
-		if !g.isAllowed(pos) {
+		if !g.isAllowed(m.file) {
 			continue
 		}
 
-		kind, value, reason := macroValue(m, macros)
+		kind, value, reason := macroValue(m, g.macros)
 		switch {
 		case reason != "":
 			g.consts[name] = constDecl{
