@@ -1045,7 +1045,7 @@ func (g *generator) emitEnums(buf *strings.Builder) {
 		// Emit the original C documentation comment above the type.
 		emitDoc(buf, e.docstring, "")
 		buf.WriteString("//so:extern ")
-		buf.WriteString(e.name)
+		buf.WriteString(e.cname)
 		buf.WriteString("\n")
 		if e.typ != "" {
 			buf.WriteString("type ")
