@@ -73,6 +73,13 @@ static unsigned sobindTUOptions(void) {
 
 extern enum CXChildVisitResult sobindVisit(unsigned kind, int xdata, uintptr_t d0, uintptr_t d1, uintptr_t d2, uintptr_t handle);
 
+// Implemented in doc.c. Kept out of the preamble because cgo does not always
+// expose new static helpers added here.
+extern CXString sobind_cursor_get_raw_comment_text(unsigned kind, int xdata,
+	uintptr_t d0, uintptr_t d1, uintptr_t d2);
+extern CXString sobind_cursor_get_brief_comment_text(unsigned kind, int xdata,
+	uintptr_t d0, uintptr_t d1, uintptr_t d2);
+
 static enum CXChildVisitResult sobindVisitThunk(CXCursor cursor, CXCursor parent, CXClientData data) {
 	(void)parent;
 	return sobindVisit(
@@ -563,6 +570,32 @@ func (c Cursor) Equal(other Cursor) bool {
 
 func (c Cursor) Hash() uint32 {
 	return uint32(C.sobind_cursor_hash(c.c))
+}
+
+// RawComment returns the raw documentation comment attached to the cursor,
+// including the comment delimiters. It returns an empty string when the
+// declaration has no comment.
+func (c Cursor) RawComment() string {
+	return goString(C.sobind_cursor_get_raw_comment_text(
+		C.uint(c.c.kind),
+		c.c.xdata,
+		c.c.data[0],
+		c.c.data[1],
+		c.c.data[2],
+	))
+}
+
+// BriefComment returns the brief documentation comment attached to the cursor,
+// without the comment delimiters. It returns an empty string when the
+// declaration has no comment.
+func (c Cursor) BriefComment() string {
+	return goString(C.sobind_cursor_get_brief_comment_text(
+		C.uint(c.c.kind),
+		c.c.xdata,
+		c.c.data[0],
+		c.c.data[1],
+		c.c.data[2],
+	))
 }
 
 // Visit calls fn for each child cursor.

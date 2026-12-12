@@ -20,6 +20,9 @@ type uv_buf_t struct {
 	len c.ULong
 }
 
+//so:extern uv_run_mode
+type uv_run_mode c.Int
+
 //so:extern UV_RUN_DEFAULT
 const UV_RUN_DEFAULT = 0
 

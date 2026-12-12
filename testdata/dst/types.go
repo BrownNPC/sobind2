@@ -55,6 +55,9 @@ type Buf struct {
 	nums [4]int32
 }
 
+//so:extern Mode
+type Mode c.Int
+
 //so:extern MODE_OFF
 const MODE_OFF = 0
 

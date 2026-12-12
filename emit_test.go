@@ -124,6 +124,13 @@ func compare(t *testing.T, srcPath, dstPath string, opts Options) {
 		t.Fatal(err)
 	}
 
+	if os.Getenv("UPDATE_GOLDEN") != "" {
+		if err := os.WriteFile(dstPath, got, 0o644); err != nil {
+			t.Fatalf("updating expected output %s: %v", dstPath, err)
+		}
+		return
+	}
+
 	want, err := os.ReadFile(dstPath)
 	if err != nil {
 		t.Fatalf("missing expected output %s: %v", dstPath, err)

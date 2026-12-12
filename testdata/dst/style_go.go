@@ -20,6 +20,9 @@ type Buf struct {
 	Len c.ULong `c:"len"`
 }
 
+//so:extern RunMode
+type RunMode c.Int
+
 //so:extern UV_RUN_DEFAULT
 const RunDefault = 0
 

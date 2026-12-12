@@ -195,13 +195,13 @@ type generator struct {
 }
 
 type enumDecl struct {
-	name   string
-	cname  string
-	typ    string // Go type name, e.g. "c.Int"
-	docstring string // Documentation comment text
-	values map[string]int64 // constant name -> value
-	notes  []note
-	order  int
+	name      string
+	cname     string
+	typ       string           // Go type name, e.g. "c.Int"
+	docstring string           // Documentation comment text
+	values    map[string]int64 // constant name -> value
+	notes     []note
+	order     int
 }
 
 func (e *enumDecl) ordinal() int { return e.order }
@@ -274,12 +274,12 @@ func (g *generator) walkTU(tu *clang.TU) {
 				key := g.rename.name(def.Spelling())
 				if _, exists := g.enumDecls[key]; !exists {
 					g.enumDecls[key] = &enumDecl{
-						name:   g.rename.name(def.Spelling()),
-						cname:  def.Spelling(),
-						typ:    "c.Int",
-						docstring: "",
-					values: map[string]int64{},
-						order:  g.nextOrder(),
+						name:      g.rename.name(def.Spelling()),
+						cname:     def.Spelling(),
+						typ:       "c.Int",
+						docstring: def.RawComment(),
+						values:    map[string]int64{},
+						order:     g.nextOrder(),
 					}
 				}
 			}
@@ -1000,11 +1000,10 @@ func (g *generator) emitEnums(buf *strings.Builder) {
 	for _, e := range sorted(g.enumDecls) {
 		buf.WriteString("\n")
 		emitNotes(buf, e.notes)
-		// Emit docstring as Go doc comment if present
+		// Emit the original C documentation comment above the type.
 		if e.docstring != "" {
-			buf.WriteString("/** ")
-			buf.WriteString(e.docstring)
-			buf.WriteString(" */\n")
+			buf.WriteString(strings.TrimRight(e.docstring, "\n"))
+			buf.WriteString("\n")
 		}
 		buf.WriteString("//so:extern ")
 		buf.WriteString(e.name)
