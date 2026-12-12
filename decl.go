@@ -41,11 +41,12 @@ func symbols[T interface {
 // funcTypeDecl is a C function pointer typedef. An empty sig means the
 // signature could not be expressed in Solod, and notes say why.
 type funcTypeDecl struct {
-	name  string
-	cname string
-	sig   string // Go function type, "func(c.Int) c.Int"
-	notes []note
-	order int
+	name      string
+	cname     string
+	sig       string // Go function type, "func(c.Int) c.Int"
+	docstring string
+	notes     []note
+	order     int
 }
 
 func (d funcTypeDecl) ordinal() int            { return d.order }
@@ -54,44 +55,48 @@ func (d funcTypeDecl) names() (string, string) { return d.cname, d.name }
 // structDecl is a C struct or union. Both map to a Go struct: an extern type
 // only names the C layout, it does not define it.
 type structDecl struct {
-	name    string
-	cname   string      // C name, "struct Foo" for a type with no typedef
-	fields  []fieldDecl // nil means opaque
-	notes   []note
-	order   int
-	filling bool // fields are being resolved; break a recursive reference
+	name      string
+	cname     string      // C name, "struct Foo" for a type with no typedef
+	fields    []fieldDecl // nil means opaque
+	docstring string
+	notes     []note
+	order     int
+	filling   bool // fields are being resolved; break a recursive reference
 }
 
 func (d structDecl) ordinal() int            { return d.order }
 func (d structDecl) names() (string, string) { return d.cname, d.name }
 
 type fieldDecl struct {
-	name  string
-	cname string // C name, differs from name when the C name is a Go keyword
-	typ   string
+	name      string
+	cname     string // C name, differs from name when the C name is a Go keyword
+	typ       string
+	docstring string
 }
 
 // constDecl is an enum member or an object-like macro. An empty value means
 // the constant could not be expressed in Solod, and notes say why.
 type constDecl struct {
-	name  string
-	cname string
-	value string
-	notes []note
-	order int
+	name      string
+	cname     string
+	value     string
+	docstring string
+	notes     []note
+	order     int
 }
 
 func (d constDecl) ordinal() int            { return d.order }
 func (d constDecl) names() (string, string) { return d.cname, d.name }
 
 type funcDecl struct {
-	name     string
-	cname    string
-	params   []paramDecl
-	result   string
-	variadic bool
-	notes    []note
-	order    int
+	name      string
+	cname     string
+	params    []paramDecl
+	result    string
+	variadic  bool
+	docstring string
+	notes     []note
+	order     int
 }
 
 func (d funcDecl) ordinal() int            { return d.order }
@@ -107,12 +112,13 @@ type paramDecl struct {
 // variable of the C string type the literal really has. An empty type means the
 // variable could not be expressed in Solod, and notes say why.
 type varDecl struct {
-	name    string
-	cname   string
-	typ     string
-	comment string // the C text of a string macro
-	notes   []note
-	order   int
+	name      string
+	cname     string
+	typ       string
+	comment   string // the C text of a string macro
+	docstring string
+	notes     []note
+	order     int
 }
 
 func (d varDecl) ordinal() int            { return d.order }

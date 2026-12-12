@@ -301,7 +301,7 @@ func (g *generator) walkTU(tu *clang.TU) {
 			if name == "" {
 				return clang.VisitContinue
 			}
-			g.addVar(name, c.Type())
+			g.addVar(name, c.Type(), c)
 		}
 		return clang.VisitContinue
 	})
@@ -363,6 +363,11 @@ func (g *generator) walkTypedef(c clang.Cursor) {
 		} else {
 			g.addStruct(name, name, cur)
 		}
+		// A typedef that names an anonymous record carries the documentation
+		// comment itself, not the record declaration.
+		if sd, ok := g.structs[name]; ok && sd.docstring == "" {
+			sd.docstring = c.RawComment()
+		}
 	case clang.TypeEnum:
 		cur := ct.DeclarationCursor()
 		if def := cur.Definition(); def.Kind() == clang.CursorEnumDecl {
@@ -396,10 +401,11 @@ func (g *generator) walkTypedef(c clang.Cursor) {
 		sig, reason := g.mapFuncPtrType(ft, paramNames(c))
 		if _, exists := g.funcTypes[name]; !exists {
 			td := funcTypeDecl{
-				name:  g.rename.name(name),
-				cname: name,
-				sig:   sig,
-				order: g.nextOrder(),
+				name:      g.rename.name(name),
+				cname:     name,
+				sig:       sig,
+				docstring: c.RawComment(),
+				order:     g.nextOrder(),
 			}
 			if reason != "" {
 				n := note{noteSkipped, name, reason}
@@ -440,24 +446,26 @@ func (g *generator) addMacro(c clang.Cursor) {
 		spellings[i] = tok.Spelling
 	}
 	g.macros[name] = &macroDef{
-		name:   name,
-		tokens: spellings,
-		fnLike: c.IsMacroFunctionLike(),
-		file:   c.Location().File,
+		name:      name,
+		tokens:    spellings,
+		fnLike:    c.IsMacroFunctionLike(),
+		file:      c.Location().File,
+		docstring: c.RawComment(),
 	}
 }
 
 // addVar registers a C global variable. A variable of a type sobind cannot map
 // is not emitted, and keeps a note in its place.
-func (g *generator) addVar(name string, t clang.Type) {
+func (g *generator) addVar(name string, t clang.Type, cur clang.Cursor) {
 	if _, exists := g.vars[name]; exists {
 		return
 	}
 	vd := &varDecl{
-		name:  g.rename.name(name),
-		cname: name,
-		typ:   g.mapType(t),
-		order: g.nextOrder(),
+		name:      g.rename.name(name),
+		cname:     name,
+		typ:       g.mapType(t),
+		docstring: cur.RawComment(),
+		order:     g.nextOrder(),
 	}
 	if vd.typ == "" {
 		n := note{noteSkipped, name, "the type is unmappable"}
@@ -469,6 +477,9 @@ func (g *generator) addVar(name string, t clang.Type) {
 // addStruct registers a struct and returns its Solod name.
 func (g *generator) addStruct(name, cname string, cur clang.Cursor) string {
 	if sd, exists := g.structs[name]; exists {
+		if sd.docstring == "" {
+			sd.docstring = cur.RawComment()
+		}
 		if !sd.filling && sd.fields == nil && len(sd.notes) == 0 && cur.IsDefinition() {
 			g.fillStruct(sd, cur)
 		}
@@ -477,9 +488,10 @@ func (g *generator) addStruct(name, cname string, cur clang.Cursor) string {
 
 	// Register before resolving fields to break self-referential cycles.
 	sd := &structDecl{
-		name:  g.rename.name(cname),
-		cname: cname,
-		order: g.nextOrder(),
+		name:      g.rename.name(cname),
+		cname:     cname,
+		docstring: cur.RawComment(),
+		order:     g.nextOrder(),
 	}
 	g.structs[name] = sd
 	g.fillStruct(sd, cur)
@@ -489,6 +501,9 @@ func (g *generator) addStruct(name, cname string, cur clang.Cursor) string {
 // addUnion registers a union and returns its Solod name.
 func (g *generator) addUnion(name, cname string, cur clang.Cursor) string {
 	if sd, exists := g.structs[name]; exists {
+		if sd.docstring == "" {
+			sd.docstring = cur.RawComment()
+		}
 		if !sd.filling && sd.fields == nil && len(sd.notes) == 0 && cur.IsDefinition() {
 			g.fillStruct(sd, cur)
 		}
@@ -496,9 +511,10 @@ func (g *generator) addUnion(name, cname string, cur clang.Cursor) string {
 	}
 
 	sd := &structDecl{
-		name:  g.rename.name(cname),
-		cname: cname,
-		order: g.nextOrder(),
+		name:      g.rename.name(cname),
+		cname:     cname,
+		docstring: cur.RawComment(),
+		order:     g.nextOrder(),
 	}
 	g.structs[name] = sd
 	g.fillStruct(sd, cur)
@@ -517,9 +533,10 @@ func (g *generator) addConstStruct(name, cname string, cur clang.Cursor) string 
 
 	// Register before resolving fields to break self-referential cycles.
 	sd := &structDecl{
-		name:  g.rename.constName(cname),
-		cname: "const " + cname,
-		order: g.nextOrder(),
+		name:      g.rename.constName(cname),
+		cname:     "const " + cname,
+		docstring: g.baseDoc(name, cur),
+		order:     g.nextOrder(),
 	}
 	g.structs[key] = sd
 	g.fillStruct(sd, cur)
@@ -534,13 +551,23 @@ func (g *generator) addConstUnion(name, cname string, cur clang.Cursor) string {
 	}
 
 	sd := &structDecl{
-		name:  g.rename.constName(cname),
-		cname: "const " + cname,
-		order: g.nextOrder(),
+		name:      g.rename.constName(cname),
+		cname:     "const " + cname,
+		docstring: g.baseDoc(name, cur),
+		order:     g.nextOrder(),
 	}
 	g.structs[key] = sd
 	g.fillStruct(sd, cur)
 	return sd.name
+}
+
+// baseDoc returns the documentation of the base type a const twin repeats,
+// falling back to the cursor itself when the base has none.
+func (g *generator) baseDoc(name string, cur clang.Cursor) string {
+	if base, ok := g.structs[name]; ok && base.docstring != "" {
+		return base.docstring
+	}
+	return cur.RawComment()
 }
 
 // fillStruct resolves the fields of a struct or union into sd,
@@ -628,7 +655,12 @@ func (g *generator) mapFields(cur clang.Cursor) (fields []fieldDecl, reason stri
 			// A `c:"..."` tag keeps the C name when the Go one has to change.
 			name += "_"
 		}
-		fields = append(fields, fieldDecl{name: name, cname: cname, typ: goType})
+		fields = append(fields, fieldDecl{
+			name:      name,
+			cname:     cname,
+			typ:       goType,
+			docstring: f.RawComment(),
+		})
 		return clang.VisitContinue
 	})
 	if reason != "" {
@@ -677,10 +709,11 @@ func (g *generator) addEnumConsts(cur clang.Cursor) {
 			value = strconv.FormatInt(signed, 10)
 		}
 		g.consts[name] = constDecl{
-			name:  g.rename.name(name),
-			cname: name,
-			value: value,
-			order: g.nextOrder(),
+			name:      g.rename.name(name),
+			cname:     name,
+			value:     value,
+			docstring: e.RawComment(),
+			order:     g.nextOrder(),
 		}
 		return clang.VisitContinue
 	})
@@ -709,13 +742,14 @@ func (g *generator) addFunc(name string, cur clang.Cursor, inline bool) {
 	}
 
 	g.funcs[name] = &funcDecl{
-		name:     g.rename.name(name),
-		cname:    name,
-		params:   params,
-		result:   result,
-		variadic: ft.IsVariadic(),
-		notes:    funcNotes(name, inline, guessed),
-		order:    g.nextOrder(),
+		name:      g.rename.name(name),
+		cname:     name,
+		params:    params,
+		result:    result,
+		variadic:  ft.IsVariadic(),
+		docstring: cur.RawComment(),
+		notes:     funcNotes(name, inline, guessed),
+		order:     g.nextOrder(),
 	}
 }
 
@@ -805,38 +839,42 @@ func (g *generator) walkMacros() {
 		switch {
 		case reason != "":
 			g.consts[name] = constDecl{
-				name:  g.rename.name(name),
-				cname: name,
-				value: "0",
-				notes: []note{{noteSkipped, name, reason}},
-				order: g.nextOrder(),
+				name:      g.rename.name(name),
+				cname:     name,
+				value:     "0",
+				docstring: m.docstring,
+				notes:     []note{{noteSkipped, name, reason}},
+				order:     g.nextOrder(),
 			}
 		case kind == macroOther:
 			// Macro could not be expressed as a constant (e.g. involves
 			// other macros like SDL_UINT64_C()). Fall back to zero.
 			g.consts[name] = constDecl{
-				name:  g.rename.name(name),
-				cname: name,
-				value: "0",
-				notes: []note{{noteSkipped, name, "value is not a literal constant"}},
-				order: g.nextOrder(),
+				name:      g.rename.name(name),
+				cname:     name,
+				value:     "0",
+				docstring: m.docstring,
+				notes:     []note{{noteSkipped, name, "value is not a literal constant"}},
+				order:     g.nextOrder(),
 			}
 		case kind == macroString:
 			// A string literal is a char array in C, not a Solod string, so the
 			// macro names a C string pointer.
 			g.vars[name] = &varDecl{
-				name:    g.rename.name(name),
-				cname:   name,
-				typ:     "*c.ConstChar",
-				comment: value,
-				order:   g.nextOrder(),
+				name:      g.rename.name(name),
+				cname:     name,
+				typ:       "*c.ConstChar",
+				comment:   value,
+				docstring: m.docstring,
+				order:     g.nextOrder(),
 			}
 		case value != "":
 			g.consts[name] = constDecl{
-				name:  g.rename.name(name),
-				cname: name,
-				value: value,
-				order: g.nextOrder(),
+				name:      g.rename.name(name),
+				cname:     name,
+				value:     value,
+				docstring: m.docstring,
+				order:     g.nextOrder(),
 			}
 		}
 	}
@@ -962,7 +1000,9 @@ func (g *generator) emitFuncTypes(buf *strings.Builder) {
 			emitNotes(buf, t.notes)
 			continue
 		}
-		buf.WriteString("\ntype ")
+		buf.WriteString("\n")
+		emitDoc(buf, t.docstring, "")
+		buf.WriteString("type ")
 		buf.WriteString(t.name)
 		buf.WriteString(" ")
 		buf.WriteString(t.sig)
@@ -974,6 +1014,7 @@ func (g *generator) emitStructs(buf *strings.Builder) {
 	for _, s := range sorted(g.structs) {
 		buf.WriteString("\n")
 		emitNotes(buf, s.notes)
+		emitDoc(buf, s.docstring, "")
 		buf.WriteString("//so:extern ")
 		buf.WriteString(s.cname)
 		buf.WriteString("\ntype ")
@@ -982,6 +1023,7 @@ func (g *generator) emitStructs(buf *strings.Builder) {
 		if s.fields != nil {
 			buf.WriteString("\n")
 			for _, f := range s.fields {
+				emitDoc(buf, f.docstring, "\t")
 				buf.WriteString("\t")
 				buf.WriteString(f.name)
 				buf.WriteString(" ")
@@ -1001,10 +1043,7 @@ func (g *generator) emitEnums(buf *strings.Builder) {
 		buf.WriteString("\n")
 		emitNotes(buf, e.notes)
 		// Emit the original C documentation comment above the type.
-		if e.docstring != "" {
-			buf.WriteString(strings.TrimRight(e.docstring, "\n"))
-			buf.WriteString("\n")
-		}
+		emitDoc(buf, e.docstring, "")
 		buf.WriteString("//so:extern ")
 		buf.WriteString(e.name)
 		buf.WriteString("\n")
@@ -1039,7 +1078,9 @@ func (g *generator) emitConsts(buf *strings.Builder) {
 			emitNotes(buf, c.notes)
 			continue
 		}
-		buf.WriteString("\n//so:extern ")
+		buf.WriteString("\n")
+		emitDoc(buf, c.docstring, "")
+		buf.WriteString("//so:extern ")
 		buf.WriteString(c.cname)
 		buf.WriteString("\nconst ")
 		buf.WriteString(c.name)
@@ -1056,7 +1097,9 @@ func (g *generator) emitVars(buf *strings.Builder) {
 			emitNotes(buf, v.notes)
 			continue
 		}
-		buf.WriteString("\n//so:extern ")
+		buf.WriteString("\n")
+		emitDoc(buf, v.docstring, "")
+		buf.WriteString("//so:extern ")
 		buf.WriteString(v.cname)
 		buf.WriteString("\nvar ")
 		buf.WriteString(v.name)
@@ -1074,6 +1117,7 @@ func (g *generator) emitFuncs(buf *strings.Builder) {
 	for _, f := range sorted(g.funcs) {
 		buf.WriteString("\n")
 		emitNotes(buf, f.notes)
+		emitDoc(buf, f.docstring, "")
 		buf.WriteString("//so:extern ")
 		buf.WriteString(f.cname)
 		buf.WriteString("\nfunc ")
@@ -1135,6 +1179,37 @@ func (g *generator) emitFuncBody(buf *strings.Builder, f *funcDecl) {
 		buf.WriteString("\n")
 	}
 	buf.WriteString("}\n")
+}
+
+// emitDoc writes a C documentation comment above a declaration. Every line is
+// re-indented so a field comment stays aligned inside its struct, regardless of
+// the indentation the comment had in the C header.
+func emitDoc(buf *strings.Builder, doc, indent string) {
+	doc = strings.TrimRight(doc, "\n")
+	if doc == "" {
+		return
+	}
+	lines := strings.Split(doc, "\n")
+	for i, line := range lines {
+		line = strings.TrimRight(line, " \t")
+		trimmed := strings.TrimLeft(line, " \t")
+		switch {
+		case i == 0:
+			buf.WriteString(indent)
+			buf.WriteString(trimmed)
+		case trimmed == "":
+			// Preserve a blank line inside the comment.
+		case strings.HasPrefix(trimmed, "*"):
+			// Keep the conventional one-space alignment under the opening /**.
+			buf.WriteString(indent)
+			buf.WriteString(" ")
+			buf.WriteString(trimmed)
+		default:
+			buf.WriteString(indent)
+			buf.WriteString(trimmed)
+		}
+		buf.WriteString("\n")
+	}
 }
 
 // emitNotes writes the notes of a declaration, one per line.

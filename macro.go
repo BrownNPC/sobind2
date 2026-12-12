@@ -8,10 +8,11 @@ import (
 // macroDef is an object-like macro definition. tokens is the replacement list,
 // with the macro name removed.
 type macroDef struct {
-	name   string
-	tokens []string
-	fnLike bool
-	file   string
+	name      string
+	tokens    []string
+	fnLike    bool
+	file      string
+	docstring string
 }
 
 // macroKind is what an object-like macro expands to.
