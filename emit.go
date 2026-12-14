@@ -269,17 +269,21 @@ func (g *generator) walkTU(tu *clang.TU) {
 				return clang.VisitContinue
 			}
 			g.addEnumConsts(c)
-			// Store enum type information for emission
-			if def := c.Definition(); def.Kind() == clang.CursorEnumDecl && def.Spelling() != "" {
-				key := g.rename.name(def.Spelling())
-				if _, exists := g.enumDecls[key]; !exists {
-					g.enumDecls[key] = &enumDecl{
-						name:      g.rename.name(def.Spelling()),
-						cname:     def.Spelling(),
-						typ:       "c.Int",
-						docstring: def.RawComment(),
-						values:    map[string]int64{},
-						order:     g.nextOrder(),
+			// Store enum type information for emission. Anonymous enums (including
+			// unnamed ones like `enum { A = 1 };`) have no C type name to bind.
+			if def := c.Definition(); def.Kind() == clang.CursorEnumDecl {
+				name := def.Spelling()
+				if name != "" && !strings.Contains(name, "(unnamed") && !def.IsAnonymous() {
+					key := g.rename.name(name)
+					if _, exists := g.enumDecls[key]; !exists {
+						g.enumDecls[key] = &enumDecl{
+							name:      g.rename.name(name),
+							cname:     name,
+							typ:       "c.Int",
+							docstring: def.RawComment(),
+							values:    map[string]int64{},
+							order:     g.nextOrder(),
+						}
 					}
 				}
 			}
@@ -374,6 +378,22 @@ func (g *generator) walkTypedef(c clang.Cursor) {
 			cur = def
 		}
 		g.addEnumConsts(cur)
+		// A typedef gives a name to an anonymous enum (`typedef enum { ... } Name;`).
+		// Emit the typedef as the enum's C type name. Named enums are already
+		// emitted when their declaration is visited.
+		if cur.Spelling() == "" || strings.Contains(cur.Spelling(), "(unnamed") || cur.IsAnonymous() {
+			key := g.rename.name(name)
+			if _, exists := g.enumDecls[key]; !exists {
+				g.enumDecls[key] = &enumDecl{
+					name:      g.rename.name(name),
+					cname:     name,
+					typ:       "c.Int",
+					docstring: c.RawComment(),
+					values:    map[string]int64{},
+					order:     g.nextOrder(),
+				}
+			}
+		}
 	case clang.TypePointer, clang.TypeFunctionProto, clang.TypeFunctionNoProto:
 		// Function pointer typedefs like typedef int (*callback)(void*,int).
 		elem := t
