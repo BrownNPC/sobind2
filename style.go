@@ -61,6 +61,12 @@ func (r *renamer) name(cname string) string {
 
 	// Transform the C name to a Solod name according to the style.
 	ident := identifier(cname)
+	// Keep leading-underscore names verbatim. They are commonly internal or
+	// collision-avoidance siblings (e.g. style vs _style) and restyling them
+	// can make distinct C symbols collapse to the same exported Solod name.
+	if strings.HasPrefix(ident, "_") {
+		return ident
+	}
 	switch r.style {
 	case styleC:
 		return ident
